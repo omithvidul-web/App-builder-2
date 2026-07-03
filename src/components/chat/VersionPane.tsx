@@ -309,7 +309,8 @@ function VersionRow({
                 className={cn(
                   "invisible mt-1 flex items-center gap-1 px-2 py-0.5 text-sm font-medium bg-(--primary) text-(--primary-foreground) hover:bg-background-lightest rounded-md transition-colors",
                   selectedVersionId === version.oid && "visible",
-                  isAnyVersionMutationPending && "opacity-50 cursor-not-allowed",
+                  isAnyVersionMutationPending &&
+                    "opacity-50 cursor-not-allowed",
                 )}
                 aria-label="Restore to this version"
                 title={
