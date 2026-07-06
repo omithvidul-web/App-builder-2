@@ -278,6 +278,7 @@ export function registerChatStreamHandlers() {
     }
     activeStreams.clear();
     partialResponses.clear();
+    streamCompletions.clear();
   });
 
   createTypedHandler(
@@ -1989,9 +1990,11 @@ ${problemReport.problems
       clearPendingMcpConsentsForChat(req.chatId);
 
       // Signal any awaiting `cancelStream` call that all writes have settled,
-      // then drop the (now-resolved) completion promise for this chat.
-      streamCompletions.delete(req.chatId);
+      // then drop the (now-resolved) completion promise for this chat. Resolve
+      // before deleting so a reader that consults the map after the abort still
+      // observes a settled promise rather than a missing entry.
       resolveCompletion();
+      streamCompletions.delete(req.chatId);
     }
   });
 
