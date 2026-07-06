@@ -105,6 +105,35 @@ export const VersionMetadataResultSchema = z.object({
   note: z.string().nullable(),
 });
 
+export const RestoreToMessageParamsSchema = z.object({
+  appId: z.number(),
+  // Constrain to positive integers: these are autoIncrement primary keys, so
+  // negative, zero, and float values are always invalid and should fail fast
+  // with a descriptive error rather than silently matching no row.
+  chatId: z.number().int().positive(),
+  messageId: z.number().int().positive(),
+  // When true (the default), the codebase (and database, if applicable) is
+  // reverted to the version before this message in addition to forking the
+  // chat. When false, only the chat is forked and the codebase is left as-is.
+  restoreCodebase: z.boolean().optional(),
+});
+
+export type RestoreToMessageParams = z.infer<
+  typeof RestoreToMessageParamsSchema
+>;
+
+export const RestoreToMessageResponseSchema = z.union([
+  z.object({ newChatId: z.number(), successMessage: z.string() }),
+  z.object({ newChatId: z.number(), warningMessage: z.string() }),
+  // No version could be determined, so no new chat was created. The renderer
+  // should stay on the current chat (there is no `newChatId` to navigate to).
+  z.object({ warningMessage: z.string() }),
+]);
+
+export type RestoreToMessageResponse = z.infer<
+  typeof RestoreToMessageResponseSchema
+>;
+
 // =============================================================================
 // Version Contracts
 // =============================================================================
@@ -144,6 +173,12 @@ export const versionContracts = {
     channel: "set-version-note",
     input: SetVersionNoteParamsSchema,
     output: VersionMetadataResultSchema,
+  }),
+
+  restoreToMessageVersion: defineContract({
+    channel: "restore-to-message-version",
+    input: RestoreToMessageParamsSchema,
+    output: RestoreToMessageResponseSchema,
   }),
 
   getCurrentBranch: defineContract({

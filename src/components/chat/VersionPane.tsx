@@ -86,6 +86,7 @@ interface VersionRowProps {
   selectedVersionId: string | null;
   isCheckingOutVersion: boolean;
   isRevertingVersion: boolean;
+  isAnyVersionMutationPending: boolean;
   showNoteEditor: boolean;
   shouldAutoFocusNote: boolean;
   versionNumberByOid: Map<string, number>;
@@ -106,6 +107,7 @@ function VersionRow({
   selectedVersionId,
   isCheckingOutVersion,
   isRevertingVersion,
+  isAnyVersionMutationPending,
   showNoteEditor,
   shouldAutoFocusNote,
   versionNumberByOid,
@@ -303,11 +305,12 @@ function VersionRow({
                   e.stopPropagation();
                   onRestoreVersion(version);
                 }}
-                disabled={isRevertingVersion}
+                disabled={isAnyVersionMutationPending}
                 className={cn(
                   "invisible mt-1 flex items-center gap-1 px-2 py-0.5 text-sm font-medium bg-(--primary) text-(--primary-foreground) hover:bg-background-lightest rounded-md transition-colors",
                   selectedVersionId === version.oid && "visible",
-                  isRevertingVersion && "opacity-50 cursor-not-allowed",
+                  isAnyVersionMutationPending &&
+                    "opacity-50 cursor-not-allowed",
                 )}
                 aria-label="Restore to this version"
                 title={
@@ -345,6 +348,7 @@ export function VersionPane({ isVisible, onClose }: VersionPaneProps) {
     isRevertingVersion,
     setVersionFavorite,
     setVersionNote,
+    isAnyVersionMutationPending,
   } = useVersions(appId);
 
   const [selectedVersionId, setSelectedVersionId] = useAtom(
@@ -802,6 +806,7 @@ export function VersionPane({ isVisible, onClose }: VersionPaneProps) {
                   selectedVersionId={selectedVersionId}
                   isCheckingOutVersion={isCheckingOutVersion}
                   isRevertingVersion={isRevertingVersion}
+                  isAnyVersionMutationPending={isAnyVersionMutationPending}
                   showNoteEditor={
                     expandedNoteVersionIds.has(version.oid) || !!version.note
                   }

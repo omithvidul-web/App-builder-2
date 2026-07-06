@@ -1,4 +1,4 @@
-import type { Message } from "@/ipc/types";
+import { ipc, type Message } from "@/ipc/types";
 import {
   DyadMarkdownParser,
   VanillaMarkdownParser,
@@ -16,9 +16,13 @@ import {
   Info,
   Bot,
   Ban,
+  Undo2,
+  Loader2,
 } from "lucide-react";
 import { formatDistanceToNow, format } from "date-fns";
 import { useVersions } from "@/hooks/useVersions";
+import { useSelectChat } from "@/hooks/useSelectChat";
+import { showError } from "@/lib/toast";
 import { useAtomValue } from "jotai";
 import { selectAtom } from "jotai/utils";
 import { selectedAppIdAtom } from "@/atoms/appAtoms";
@@ -33,6 +37,17 @@ import {
   TooltipTrigger,
   TooltipContent,
 } from "@/components/ui/tooltip";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { buttonVariants } from "@/components/ui/button";
 import { unescapeXmlAttr } from "../../../shared/xmlEscape";
 import {
   isCancelledResponseContent,
@@ -96,7 +111,13 @@ const ChatMessage = ({
 }: ChatMessageProps) => {
   const { isStreaming } = useStreamChat();
   const appId = useAtomValue(selectedAppIdAtom);
-  const { versions: liveVersions } = useVersions(appId);
+  const {
+    versions: liveVersions,
+    restoreToMessage,
+    isRestoringToMessage,
+    isAnyVersionMutationPending,
+  } = useVersions(appId);
+  const { selectChat } = useSelectChat();
   const assistantTextContent =
     message.role === "assistant"
       ? stripCancelledResponseNotice(message.content)
@@ -114,6 +135,7 @@ const ChatMessage = ({
     [selectedChatId],
   );
   const hasPreviewForChat = useAtomValue(hasPreviewForChatAtom);
+  const [showRestoreConfirm, setShowRestoreConfirm] = useState(false);
   const hasStreamingPreview =
     message.role === "assistant" &&
     isLastMessage &&
@@ -189,6 +211,37 @@ const ChatMessage = ({
   const attachmentSize: AttachmentSize =
     attachments.length === 1 ? "lg" : attachments.length <= 3 ? "md" : "sm";
 
+  // Exclude cancelled prompts: they render greyed out with a "Cancelled" label,
+  // and showing an undo arrow on a turn that never completed (and may have left
+  // partial file changes) is confusing.
+  const showRestoreButton =
+    message.role === "user" && hasUserText && !isCancelled;
+
+  const handleRestoreToMessage = async (restoreCodebase: boolean) => {
+    if (appId == null || selectedChatId == null) {
+      return;
+    }
+    setShowRestoreConfirm(false);
+    try {
+      if (isStreaming) {
+        await ipc.chat.cancelStream(selectedChatId);
+      }
+      const result = await restoreToMessage({
+        chatId: selectedChatId,
+        messageId: message.id,
+        restoreCodebase,
+      });
+      // A `newChatId` is only returned when a new chat was actually created. If
+      // no version could be determined, we stay on the current chat (the user
+      // still sees the warning toast).
+      if ("newChatId" in result) {
+        selectChat({ chatId: result.newChatId, appId });
+      }
+    } catch (error) {
+      showError(error);
+    }
+  };
+
   return (
     <div
       className={`flex ${message.role === "assistant" ? "justify-start" : "justify-end"}`}
@@ -200,9 +253,75 @@ const ChatMessage = ({
         {(message.role === "assistant" || hasUserText) && (
           <div
             className={`rounded-lg p-2 ${
-              message.role === "assistant" ? "" : "ml-24 bg-(--sidebar-accent)"
+              message.role === "assistant"
+                ? ""
+                : "relative ml-24 bg-(--sidebar-accent)"
             }`}
           >
+            {showRestoreButton && (
+              <>
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <button
+                        data-testid="restore-to-message-button"
+                        onClick={() => setShowRestoreConfirm(true)}
+                        disabled={isAnyVersionMutationPending}
+                        aria-label="Restore to this point"
+                        className="absolute -top-2 -right-2 z-10 flex h-6 w-6 items-center justify-center rounded-full border bg-(--background) text-gray-500 shadow-sm transition-colors duration-200 hover:text-gray-700 disabled:cursor-not-allowed dark:text-gray-400 dark:hover:text-gray-200"
+                      />
+                    }
+                  >
+                    {isRestoringToMessage ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Undo2 className="h-3.5 w-3.5" />
+                    )}
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    Fork or restore to before this message in a new chat
+                  </TooltipContent>
+                </Tooltip>
+                <AlertDialog
+                  open={showRestoreConfirm}
+                  onOpenChange={setShowRestoreConfirm}
+                >
+                  <AlertDialogContent>
+                    <AlertDialogHeader>
+                      <AlertDialogTitle>
+                        Restore to this point?
+                      </AlertDialogTitle>
+                      <AlertDialogDescription>
+                        This creates a new chat containing only the messages
+                        before this point. Your current chat is left unchanged.
+                        "Restore code &amp; fork chat" also reverts your
+                        codebase to its state before this message; "Fork chat
+                        only" leaves your files as they are.
+                      </AlertDialogDescription>
+                    </AlertDialogHeader>
+                    <AlertDialogFooter className="flex-col sm:flex-col sm:justify-normal">
+                      <AlertDialogAction
+                        data-testid="confirm-restore-to-message-button"
+                        className="w-full"
+                        onClick={() => handleRestoreToMessage(true)}
+                      >
+                        Restore code & fork chat
+                      </AlertDialogAction>
+                      <AlertDialogAction
+                        data-testid="fork-chat-button"
+                        className={`${buttonVariants({ variant: "outline" })} w-full text-foreground`}
+                        onClick={() => handleRestoreToMessage(false)}
+                      >
+                        Fork chat only
+                      </AlertDialogAction>
+                      <AlertDialogCancel className="w-full">
+                        Cancel
+                      </AlertDialogCancel>
+                    </AlertDialogFooter>
+                  </AlertDialogContent>
+                </AlertDialog>
+              </>
+            )}
             {message.role === "assistant" &&
             !hasAssistantText &&
             isStreaming &&

@@ -1,5 +1,5 @@
 import { db } from "../../db";
-import { apps, messages, versions } from "../../db/schema";
+import { apps, chats, messages, versions } from "../../db/schema";
 import { desc, eq, and, gt, gte } from "drizzle-orm";
 import type { GitCommit } from "../git_types";
 import fs from "node:fs";
@@ -13,6 +13,7 @@ import { versionContracts } from "../types/version";
 import { deployAllSupabaseFunctions } from "../../supabase_admin/supabase_utils";
 import { readSettings } from "../../main/settings";
 import {
+  gitAddAll,
   gitCheckout,
   gitCommit,
   gitStageToRevert,
@@ -210,6 +211,201 @@ async function restoreBranchForPreview({
   );
 }
 
+/**
+ * Reverts the app's codebase (and Neon DB / Supabase functions / cloud sandbox)
+ * to the given version. This does NOT modify any chat messages and does NOT take
+ * the per-app lock — callers are responsible for holding `withLock(appId)`.
+ */
+async function revertCodebaseToVersion({
+  appId,
+  app,
+  appPath,
+  previousVersionId,
+}: {
+  appId: number;
+  app: typeof apps.$inferSelect;
+  appPath: string;
+  previousVersionId: string;
+}): Promise<{ successMessage: string; warningMessage: string }> {
+  let successMessage = "Restored version";
+  let warningMessage = "";
+
+  // Get the current commit hash before reverting
+  const currentCommitHash = await getCurrentCommitHash({
+    path: appPath,
+    ref: "main",
+  });
+
+  await gitCheckout({
+    path: appPath,
+    ref: "main",
+  });
+
+  // A cancelled/aborted stream leaves the AI's partial file writes uncommitted
+  // in the working tree (`cancelStream` only aborts; it never commits). That
+  // would make `gitStageToRevert` refuse to run ("working tree has uncommitted
+  // changes"). Commit those pending changes first so they're preserved as a
+  // version (consistent with Dyad's one-commit-per-turn model) and the revert
+  // can proceed against a clean tree. This must run before
+  // `storeDbTimestampAtCurrentVersion` so the Neon timestamp binds to the
+  // committed state rather than the soon-to-be-discarded dirty tree.
+  if (!(await isGitStatusClean({ path: appPath }))) {
+    // Stage everything first so untracked files (e.g. a newly added
+    // pnpm-workspace.yaml) are included. With native git, `git commit` only
+    // commits staged changes, so without this the commit would fail with
+    // "nothing added to commit but untracked files present" and the revert
+    // would abort.
+    await gitAddAll({ path: appPath });
+    await gitCommit({
+      path: appPath,
+      message:
+        "Saved uncommitted changes before restoring to an earlier version",
+    });
+  }
+
+  if (app.neonProjectId && app.neonDevelopmentBranchId) {
+    // We are going to add a new commit on top, so let's store
+    // the current timestamp at the current version.
+    await storeDbTimestampAtCurrentVersion({
+      appId,
+    });
+  }
+
+  await gitStageToRevert({
+    path: appPath,
+    targetOid: previousVersionId,
+  });
+  const isClean = await isGitStatusClean({ path: appPath });
+  if (!isClean) {
+    await gitCommit({
+      path: appPath,
+      message: `Reverted all changes back to version ${previousVersionId}`,
+    });
+  }
+
+  if (app.neonProjectId && app.neonDevelopmentBranchId) {
+    const version = await db.query.versions.findFirst({
+      where: and(
+        eq(versions.appId, appId),
+        eq(versions.commitHash, previousVersionId),
+      ),
+    });
+    if (version && version.neonDbTimestamp) {
+      try {
+        const preserveBranchName = `preserve_${currentCommitHash}-${Date.now()}`;
+        const neonClient = await getNeonClient();
+        const response = await retryOnLocked(
+          () =>
+            neonClient.restoreProjectBranch(
+              app.neonProjectId!,
+              app.neonDevelopmentBranchId!,
+              {
+                source_branch_id: app.neonDevelopmentBranchId!,
+                source_timestamp: version.neonDbTimestamp!,
+                preserve_under_name: preserveBranchName,
+              },
+            ),
+          `Restore development branch ${app.neonDevelopmentBranchId} for app ${appId}`,
+        );
+        // Update all versions which have a newer DB timestamp than the version we're restoring to
+        // and remove their DB timestamp.
+        await db
+          .update(versions)
+          .set({ neonDbTimestamp: null })
+          .where(
+            and(
+              eq(versions.appId, appId),
+              gt(versions.neonDbTimestamp, version.neonDbTimestamp),
+            ),
+          );
+
+        const preserveBranchId = response.data.branch.parent_id;
+        if (!preserveBranchId) {
+          throw new DyadError(
+            "Preserve branch ID not found",
+            DyadErrorKind.NotFound,
+          );
+        }
+        logger.info(
+          `Deleting preserve branch ${preserveBranchId} for app ${appId}`,
+        );
+        // Intentionally do not await this because it's not
+        // critical for the restore operation, it's to clean up branches
+        // so the user doesn't hit the branch limit later. The error is
+        // handled via `.catch()` rather than a surrounding try/catch
+        // because, without an `await`, a try/catch would not catch the
+        // promise rejection and it would surface as an unhandled rejection.
+        retryOnLocked(
+          () =>
+            neonClient.deleteProjectBranch(
+              app.neonProjectId!,
+              preserveBranchId,
+            ),
+          `Delete preserve branch ${preserveBranchId} for app ${appId}`,
+          { retryBranchWithChildError: true },
+        ).catch((error) => {
+          const errorMessage = getNeonErrorMessage(error);
+          logger.error("Error in deleteProjectBranch:", errorMessage);
+        });
+        // Only claim the database was included when the restore actually
+        // succeeded. Setting this after the catch would wrongly report
+        // "(including database)" even when the Neon restore failed and
+        // `warningMessage` was set.
+        successMessage =
+          "Successfully restored to version (including database)";
+      } catch (error) {
+        logger.error(
+          "Error restoring Neon development branch during revert:",
+          getNeonErrorMessage(error),
+        );
+        // Use the shared helper so the retention-window case gets its
+        // user-friendly explanation instead of a raw error string.
+        warningMessage = getDatabaseRestoreWarning(error);
+        // Do not throw, so we can finish switching the postgres branch
+        // It might throw because they picked a timestamp that's too old.
+      }
+    }
+    await switchPostgresToDevelopmentBranch({
+      neonProjectId: app.neonProjectId,
+      neonDevelopmentBranchId: app.neonDevelopmentBranchId,
+      appPath: app.path,
+    });
+  }
+  // Re-deploy all Supabase edge functions after reverting
+  if (app.supabaseProjectId) {
+    try {
+      logger.info(
+        `Re-deploying all Supabase edge functions for app ${appId} after revert`,
+      );
+      const settings = readSettings();
+      const deployErrors = await deployAllSupabaseFunctions({
+        appPath,
+        supabaseProjectId: app.supabaseProjectId,
+        supabaseOrganizationSlug: app.supabaseOrganizationSlug ?? null,
+        skipPruneEdgeFunctions: settings.skipPruneEdgeFunctions ?? false,
+      });
+
+      if (deployErrors.length > 0) {
+        warningMessage += `Some Supabase functions failed to deploy after revert: ${deployErrors.join(", ")}`;
+        logger.warn(warningMessage);
+        // Note: We don't fail the revert operation if function deployment fails
+        // The code has been successfully reverted, but functions may be out of sync
+      } else {
+        logger.info(
+          `Successfully re-deployed all Supabase edge functions for app ${appId}`,
+        );
+      }
+    } catch (error) {
+      warningMessage += `Error re-deploying Supabase edge functions after revert: ${error}`;
+      logger.warn(warningMessage);
+      // Continue with the revert operation even if function deployment fails
+    }
+  }
+  await syncCloudSandboxSnapshotBestEffort(appId);
+
+  return { successMessage, warningMessage };
+}
+
 export function registerVersionHandlers() {
   createTypedHandler(versionContracts.listVersions, async (_, params) => {
     const { appId } = params;
@@ -388,8 +584,6 @@ export function registerVersionHandlers() {
   createTypedHandler(versionContracts.revertVersion, async (_, params) => {
     const { appId, previousVersionId, currentChatMessageId } = params;
     return withLock(appId, async () => {
-      let successMessage = "Restored version";
-      let warningMessage = "";
       const app = await db.query.apps.findFirst({
         where: eq(apps.id, appId),
       });
@@ -399,36 +593,13 @@ export function registerVersionHandlers() {
       }
 
       const appPath = getDyadAppPath(app.path);
-      // Get the current commit hash before reverting
-      const currentCommitHash = await getCurrentCommitHash({
-        path: appPath,
-        ref: "main",
-      });
 
-      await gitCheckout({
-        path: appPath,
-        ref: "main",
+      const { successMessage, warningMessage } = await revertCodebaseToVersion({
+        appId,
+        app,
+        appPath,
+        previousVersionId,
       });
-
-      if (app.neonProjectId && app.neonDevelopmentBranchId) {
-        // We are going to add a new commit on top, so let's store
-        // the current timestamp at the current version.
-        await storeDbTimestampAtCurrentVersion({
-          appId,
-        });
-      }
-
-      await gitStageToRevert({
-        path: appPath,
-        targetOid: previousVersionId,
-      });
-      const isClean = await isGitStatusClean({ path: appPath });
-      if (!isClean) {
-        await gitCommit({
-          path: appPath,
-          message: `Reverted all changes back to version ${previousVersionId}`,
-        });
-      }
 
       // Delete messages based on currentChatMessageId if provided, otherwise use commit hash lookup
       if (currentChatMessageId) {
@@ -491,126 +662,271 @@ export function registerVersionHandlers() {
         }
       }
 
-      if (app.neonProjectId && app.neonDevelopmentBranchId) {
-        const version = await db.query.versions.findFirst({
-          where: and(
-            eq(versions.appId, appId),
-            eq(versions.commitHash, previousVersionId),
-          ),
-        });
-        if (version && version.neonDbTimestamp) {
-          try {
-            const preserveBranchName = `preserve_${currentCommitHash}-${Date.now()}`;
-            const neonClient = await getNeonClient();
-            const response = await retryOnLocked(
-              () =>
-                neonClient.restoreProjectBranch(
-                  app.neonProjectId!,
-                  app.neonDevelopmentBranchId!,
-                  {
-                    source_branch_id: app.neonDevelopmentBranchId!,
-                    source_timestamp: version.neonDbTimestamp!,
-                    preserve_under_name: preserveBranchName,
-                  },
-                ),
-              `Restore development branch ${app.neonDevelopmentBranchId} for app ${appId}`,
-            );
-            // Update all versions which have a newer DB timestamp than the version we're restoring to
-            // and remove their DB timestamp.
-            await db
-              .update(versions)
-              .set({ neonDbTimestamp: null })
-              .where(
-                and(
-                  eq(versions.appId, appId),
-                  gt(versions.neonDbTimestamp, version.neonDbTimestamp),
-                ),
-              );
-
-            const preserveBranchId = response.data.branch.parent_id;
-            if (!preserveBranchId) {
-              throw new DyadError(
-                "Preserve branch ID not found",
-                DyadErrorKind.NotFound,
-              );
-            }
-            logger.info(
-              `Deleting preserve branch ${preserveBranchId} for app ${appId}`,
-            );
-            try {
-              // Intentionally do not await this because it's not
-              // critical for the restore operation, it's to clean up branches
-              // so the user doesn't hit the branch limit later.
-              retryOnLocked(
-                () =>
-                  neonClient.deleteProjectBranch(
-                    app.neonProjectId!,
-                    preserveBranchId,
-                  ),
-                `Delete preserve branch ${preserveBranchId} for app ${appId}`,
-                { retryBranchWithChildError: true },
-              );
-            } catch (error) {
-              const errorMessage = getNeonErrorMessage(error);
-              logger.error("Error in deleteProjectBranch:", errorMessage);
-            }
-            successMessage =
-              "Successfully restored to version (including database)";
-          } catch (error) {
-            logger.error(
-              "Error restoring Neon development branch during revert:",
-              getNeonErrorMessage(error),
-            );
-            // Do not throw: the code has already been reverted, so we keep the
-            // current database, warn the user, and finish switching the
-            // postgres branch. This commonly happens when the picked version is
-            // older than Neon's retention window.
-            warningMessage = getDatabaseRestoreWarning(error);
-          }
-        }
-        await switchPostgresToDevelopmentBranch({
-          neonProjectId: app.neonProjectId,
-          neonDevelopmentBranchId: app.neonDevelopmentBranchId,
-          appPath: app.path,
-        });
-      }
-      // Re-deploy all Supabase edge functions after reverting
-      if (app.supabaseProjectId) {
-        try {
-          logger.info(
-            `Re-deploying all Supabase edge functions for app ${appId} after revert`,
-          );
-          const settings = readSettings();
-          const deployErrors = await deployAllSupabaseFunctions({
-            appPath,
-            supabaseProjectId: app.supabaseProjectId,
-            supabaseOrganizationSlug: app.supabaseOrganizationSlug ?? null,
-            skipPruneEdgeFunctions: settings.skipPruneEdgeFunctions ?? false,
-          });
-
-          if (deployErrors.length > 0) {
-            warningMessage += `Some Supabase functions failed to deploy after revert: ${deployErrors.join(", ")}`;
-            logger.warn(warningMessage);
-            // Note: We don't fail the revert operation if function deployment fails
-            // The code has been successfully reverted, but functions may be out of sync
-          } else {
-            logger.info(
-              `Successfully re-deployed all Supabase edge functions for app ${appId}`,
-            );
-          }
-        } catch (error) {
-          warningMessage += `Error re-deploying Supabase edge functions after revert: ${error}`;
-          logger.warn(warningMessage);
-          // Continue with the revert operation even if function deployment fails
-        }
-      }
-      await syncCloudSandboxSnapshotBestEffort(appId);
       if (warningMessage) {
         return { warningMessage };
       }
       return { successMessage };
     });
   });
+
+  createTypedHandler(
+    versionContracts.restoreToMessageVersion,
+    async (_, params) => {
+      const { appId, chatId, messageId, restoreCodebase = true } = params;
+      return withLock(appId, async () => {
+        const app = await db.query.apps.findFirst({
+          where: eq(apps.id, appId),
+        });
+        if (!app) {
+          throw new DyadError("App not found", DyadErrorKind.NotFound);
+        }
+        const appPath = getDyadAppPath(app.path);
+
+        const chat = await db.query.chats.findFirst({
+          where: eq(chats.id, chatId),
+          with: {
+            messages: {
+              orderBy: (messages, { asc }) => [
+                asc(messages.createdAt),
+                asc(messages.id),
+              ],
+            },
+          },
+        });
+        if (!chat) {
+          throw new DyadError("Chat not found", DyadErrorKind.NotFound);
+        }
+        // Defense in depth: make sure the chat actually belongs to this app so
+        // a mismatched (appId, chatId) from the renderer can't create a chat
+        // under the wrong app or revert to a commit from another app's repo.
+        if (chat.appId !== appId) {
+          throw new DyadError(
+            "Chat does not belong to this app",
+            DyadErrorKind.Validation,
+          );
+        }
+
+        const targetIndex = chat.messages.findIndex((m) => m.id === messageId);
+        if (targetIndex === -1) {
+          throw new DyadError("Message not found", DyadErrorKind.NotFound);
+        }
+
+        const messagesBefore = chat.messages.slice(0, targetIndex);
+
+        // Restoring to the very first message is allowed: "version 1" is the
+        // commit that existed before the first message's changes were applied,
+        // so we restore to that version and fork an empty chat (no prior
+        // messages to copy). The empty chat starts from the restored version.
+
+        // Determine the version that existed right before the target message.
+        // Primary signal: the assistant message that responded to the target
+        // user message stores `sourceCommitHash` = the commit current when that
+        // turn started (i.e. before its code changes). Walk forward past any
+        // intervening user messages (e.g. consecutive prompts or compaction
+        // summaries) to find that responding assistant message.
+        let targetCommitHash: string | null = null;
+        for (let i = targetIndex + 1; i < chat.messages.length; i++) {
+          const m = chat.messages[i];
+          if (m.role === "assistant") {
+            targetCommitHash = m.sourceCommitHash ?? null;
+            break;
+          }
+        }
+        // Fallback: the assistant message preceding the target user message
+        // stores `commitHash` = the version that existed when it finished, which
+        // is the state right before the target message was sent.
+        if (!targetCommitHash) {
+          for (let i = targetIndex - 1; i >= 0; i--) {
+            const m = chat.messages[i];
+            if (m.role === "assistant" && m.commitHash) {
+              targetCommitHash = m.commitHash;
+              break;
+            }
+          }
+        }
+        // Final fallback: the commit the chat started from.
+        if (!targetCommitHash) {
+          targetCommitHash = chat.initialCommitHash ?? null;
+        }
+
+        // When the user chose to also restore the codebase, we need a concrete
+        // version to revert to. Revert the codebase first: if this throws (e.g.
+        // a Git or Neon error), we bail out before touching the database so we
+        // don't leave an orphaned, partially-created chat behind. A
+        // `warningMessage` still means the codebase was reverted (only a
+        // secondary step failed), so we go on to create the new chat in that
+        // case. When the user only forks the chat, we skip the revert entirely.
+        let successMessage = "Forked the chat into a new chat.";
+        let warningMessage = "";
+
+        if (restoreCodebase) {
+          if (!targetCommitHash) {
+            // No version could be determined, so we don't create a new chat.
+            // Omit `newChatId` so the renderer stays on the current chat instead
+            // of "navigating" to the same one (which would look like a no-op).
+            return {
+              warningMessage:
+                "Could not determine a version to restore to for this message.",
+            };
+          }
+          // The hash was resolved from stored DB fields, so a garbage-collected
+          // or stale value would otherwise surface as an opaque git error from
+          // `gitStageToRevert`. Validate it exists first (mirroring the
+          // `revertVersion` flow) and return a user-friendly warning instead of
+          // creating the forked chat if it doesn't.
+          try {
+            await assertVersionExists({
+              appPath,
+              versionId: targetCommitHash,
+            });
+          } catch (error) {
+            if (
+              error instanceof DyadError &&
+              error.kind === DyadErrorKind.NotFound
+            ) {
+              return {
+                warningMessage:
+                  "Could not restore the codebase because the target version no longer exists in the repository.",
+              };
+            }
+            throw error;
+          }
+          const result = await revertCodebaseToVersion({
+            appId,
+            app,
+            appPath,
+            previousVersionId: targetCommitHash,
+          });
+          successMessage = result.successMessage;
+          warningMessage = result.warningMessage;
+        }
+
+        // Carry over the original chat's title (with a suffix) so the forked
+        // chat is identifiable in the sidebar instead of showing up as another
+        // indistinguishable "untitled" entry after one or more restores. When
+        // the original is untitled we still apply a bare "(restored)" label so
+        // the fork isn't rendered as a generic "New Chat" entry. Strip any
+        // existing "(restored)" suffix first so repeated restores don't pile up
+        // (e.g. "My App (restored) (restored)") and clutter the sidebar.
+        const baseTitle = chat.title?.replace(/ \(restored\)$/, "") ?? null;
+        const restoredTitle = baseTitle
+          ? `${baseTitle} (restored)`
+          : "(restored)";
+
+        // Anchor the forked chat to the version it actually starts from. When we
+        // restored the codebase, that's the target version. When we only forked
+        // the chat (codebase left untouched), the new chat starts from the
+        // current tree, so use the current commit instead of the historical
+        // target — otherwise "changes since chat started" would incorrectly span
+        // everything between the old target and HEAD.
+        const forkInitialCommitHash = restoreCodebase
+          ? targetCommitHash
+          : await getCurrentCommitHash({ path: appPath, ref: "main" }).catch(
+              () => targetCommitHash,
+            );
+
+        // Compile-time guard so a new column added to the `messages` schema in
+        // db/schema.ts isn't silently dropped when copying messages into the
+        // forked chat. Every column must be classified below as either copied
+        // (in the `.map` further down) or intentionally excluded; adding a
+        // column to the schema without listing it here becomes a type error.
+        type CopiedMessageColumn =
+          | "role"
+          | "content"
+          | "approvalState"
+          | "sourceCommitHash"
+          | "commitHash"
+          | "requestId"
+          | "maxTokensUsed"
+          | "model"
+          | "aiMessagesJson"
+          | "isCompactionSummary"
+          | "createdAt";
+        // Deliberately not copied from the source message:
+        //  - `id`: autoIncrement primary key, generated per inserted row.
+        //  - `chatId`: set to the newly created chat below.
+        //  - `usingFreeAgentModeQuota`: reset to false (see note below).
+        type ExcludedMessageColumn =
+          | "id"
+          | "chatId"
+          | "usingFreeAgentModeQuota";
+        // If a column is neither copied nor excluded, this `Exclude` is no
+        // longer `never` and the assignment fails to compile, flagging the
+        // unclassified column.
+        const _assertAllMessageColumnsHandled: Exclude<
+          keyof typeof messages.$inferSelect,
+          CopiedMessageColumn | ExcludedMessageColumn
+        > extends never
+          ? true
+          : never = true;
+        void _assertAllMessageColumnsHandled;
+
+        // Create the new chat pointing at that version and copy over the earlier
+        // messages atomically. We insert directly (instead of using the
+        // createChat handler) so `initialCommitHash` is the intended version
+        // rather than whatever the createChat handler would capture. Wrapping
+        // both inserts in a transaction ensures we never leave behind an
+        // orphaned, empty "(restored)" chat if the messages insert fails after
+        // the chat insert. better-sqlite3 transactions are synchronous, so the
+        // callback uses the sync query API (`.get()`/`.run()`) rather than
+        // `await`.
+        const newChat = db.transaction((tx) => {
+          const createdChat = tx
+            .insert(chats)
+            .values({
+              appId,
+              title: restoredTitle,
+              chatMode: chat.chatMode,
+              initialCommitHash: forkInitialCommitHash,
+            })
+            .returning()
+            .get();
+
+          // Copy all messages that came before the target message into the new
+          // chat, preserving their fields and ordering.
+          if (messagesBefore.length > 0) {
+            tx.insert(messages)
+              .values(
+                // IMPORTANT: keep this field list in sync with the `messages`
+                // table schema in db/schema.ts. New columns are NOT copied
+                // automatically — add them here (or make a conscious decision to
+                // omit them, like `usingFreeAgentModeQuota` below) when the
+                // schema changes. The `_assertAllMessageColumnsHandled` guard
+                // above enforces this classification at compile time.
+                messagesBefore.map((m) => ({
+                  chatId: createdChat.id,
+                  role: m.role,
+                  content: m.content,
+                  approvalState: m.approvalState,
+                  sourceCommitHash: m.sourceCommitHash,
+                  commitHash: m.commitHash,
+                  requestId: m.requestId,
+                  maxTokensUsed: m.maxTokensUsed,
+                  model: m.model,
+                  aiMessagesJson: m.aiMessagesJson,
+                  // Don't carry over the free-agent quota flag. The copied
+                  // messages represent already-completed turns; preserving the
+                  // flag would make getFreeAgentQuotaStatus (which counts every
+                  // row globally) double-count those past requests and could
+                  // exhaust a non-Pro user's quota without any new model call.
+                  usingFreeAgentModeQuota: false,
+                  isCompactionSummary: m.isCompactionSummary,
+                  createdAt: m.createdAt,
+                })),
+              )
+              .run();
+          }
+
+          return createdChat;
+        });
+
+        if (warningMessage) {
+          return { newChatId: newChat.id, warningMessage };
+        }
+        return { newChatId: newChat.id, successMessage };
+      });
+    },
+  );
 
   createTypedHandler(versionContracts.checkoutVersion, async (_, params) => {
     const { appId, versionId: gitRef } = params;
