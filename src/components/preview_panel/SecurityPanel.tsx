@@ -1,5 +1,6 @@
-import { useAtomValue } from "jotai";
+import { useAtomValue, useSetAtom } from "jotai";
 import { selectedAppIdAtom } from "@/atoms/appAtoms";
+import { isChatPanelHiddenAtom } from "@/atoms/viewAtoms";
 import { useSecurityReview } from "@/hooks/useSecurityReview";
 import { ipc } from "@/ipc/types";
 import { queryKeys } from "@/lib/queryKeys";
@@ -24,14 +25,36 @@ import type {
   SecurityFinding,
   SecurityReviewResult,
 } from "@/ipc/types/security";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { VanillaMarkdownParser } from "@/components/chat/DyadMarkdownParser";
-import { showSuccess, showWarning } from "@/lib/toast";
+import { showSuccess, showWarning, toast } from "@/lib/toast";
 import { useLoadAppFile } from "@/hooks/useLoadAppFile";
 import { useQueryClient } from "@tanstack/react-query";
 import { useSelectChat } from "@/hooks/useSelectChat";
 
 const DESCRIPTION_PREVIEW_LENGTH = 150;
+
+const buildFixPrompt = (findings: SecurityFinding[]): string => {
+  if (findings.length === 1) {
+    const finding = findings[0];
+    return `Please fix the following security issue in a simple and effective way:
+
+**${finding.title}** (${finding.level} severity)
+
+${finding.description}`;
+  }
+
+  const issuesList = findings
+    .map(
+      (finding, index) =>
+        `${index + 1}. **${finding.title}** (${finding.level} severity)\n${finding.description}`,
+    )
+    .join("\n\n");
+
+  return `Please fix the following ${findings.length} security issues in a simple and effective way:
+
+${issuesList}`;
+};
 
 const createFindingKey = (finding: {
   title: string;
@@ -653,6 +676,7 @@ function FindingDetailsDialog({
 
 export const SecurityPanel = () => {
   const selectedAppId = useAtomValue(selectedAppIdAtom);
+  const setIsChatPanelHidden = useSetAtom(isChatPanelHiddenAtom);
   const { selectChat } = useSelectChat();
   const queryClient = useQueryClient();
   const { streamMessage } = useStreamChat({ hasChatId: false });
@@ -670,6 +694,7 @@ export const SecurityPanel = () => {
     new Set(),
   );
   const [isFixingSelected, setIsFixingSelected] = useState(false);
+  const activeFixStreamChatIdsRef = useRef<Set<number>>(new Set());
 
   const {
     content: fetchedRules,
@@ -739,6 +764,7 @@ export const SecurityPanel = () => {
       const chatId = await ipc.chat.createChat(selectedAppId);
 
       // Select the new chat (updates session/recent tracking and navigates)
+      setIsChatPanelHidden(false);
       selectChat({ chatId, appId: selectedAppId });
       queryClient.invalidateQueries({ queryKey: queryKeys.chats.all });
 
@@ -758,40 +784,102 @@ export const SecurityPanel = () => {
     }
   };
 
-  const handleFixIssue = async (finding: SecurityFinding) => {
+  // Opens the fix chat for the given findings, creating it (and sending the
+  // fix prompt) only if one doesn't already exist for this review + findings.
+  // Returns true if a fix chat was opened.
+  const openFixChat = async ({
+    findingsToFix,
+    setFixing,
+    onFixSettled,
+  }: {
+    findingsToFix: SecurityFinding[];
+    setFixing: (fixing: boolean) => void;
+    onFixSettled?: () => void;
+  }): Promise<"created" | "existing" | null> => {
     if (!selectedAppId) {
       showError("No app selected");
-      return;
+      return null;
+    }
+    if (!data) {
+      showError("No security review loaded");
+      return null;
+    }
+    if (findingsToFix.length === 0) {
+      showError("No valid issues selected");
+      return null;
     }
 
+    setFixing(true);
     try {
-      const key = createFindingKey(finding);
-      setFixingFindingKey(key);
-
-      const chatId = await ipc.chat.createChat(selectedAppId);
-
-      // Select the new chat (updates session/recent tracking and navigates)
-      selectChat({ chatId, appId: selectedAppId });
-      queryClient.invalidateQueries({ queryKey: queryKeys.chats.all });
-
-      const prompt = `Please fix the following security issue in a simple and effective way:
-
-**${finding.title}** (${finding.level} severity)
-
-${finding.description}`;
-
-      await streamMessage({
-        prompt,
-        chatId,
-        appId: selectedAppId,
-        onSettled: () => {
-          setFixingFindingKey(null);
+      const { chatId, created } = await ipc.security.getOrCreateSecurityFixChat(
+        {
+          appId: selectedAppId,
+          reviewChatId: data.chatId,
+          findings: findingsToFix,
         },
-      });
+      );
+
+      // Make sure the user can see the fix chat
+      setIsChatPanelHidden(false);
+      selectChat({ chatId, appId: selectedAppId });
+
+      const sendFixPrompt = async () => {
+        if (activeFixStreamChatIdsRef.current.has(chatId)) {
+          return;
+        }
+        setFixing(true);
+        setIsChatPanelHidden(false);
+        selectChat({ chatId, appId: selectedAppId });
+        activeFixStreamChatIdsRef.current.add(chatId);
+        try {
+          await streamMessage({
+            prompt: buildFixPrompt(findingsToFix),
+            chatId,
+            appId: selectedAppId,
+            onSettled: () => {
+              activeFixStreamChatIdsRef.current.delete(chatId);
+              setFixing(false);
+              onFixSettled?.();
+            },
+          });
+        } catch (err) {
+          activeFixStreamChatIdsRef.current.delete(chatId);
+          showError(`Failed to run fix: ${err}`);
+          setFixing(false);
+        }
+      };
+
+      if (created) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.chats.all });
+        await sendFixPrompt();
+      } else {
+        setFixing(false);
+        toast.info("Opened existing fix chat", {
+          duration: 10_000,
+          action: {
+            label: "Re-run fix",
+            onClick: () => {
+              void sendFixPrompt();
+            },
+          },
+        });
+      }
+      return created ? "created" : "existing";
     } catch (err) {
       showError(`Failed to create fix chat: ${err}`);
-      setFixingFindingKey(null);
+      setFixing(false);
+      return null;
     }
+  };
+
+  const handleFixIssue = async (finding: SecurityFinding) => {
+    const key = createFindingKey(finding);
+    await openFixChat({
+      findingsToFix: [finding],
+      setFixing: (fixing) => {
+        setFixingFindingKey(fixing ? key : null);
+      },
+    });
   };
 
   const handleToggleSelection = (findingKey: string) => {
@@ -824,50 +912,37 @@ ${finding.description}`;
   };
 
   const handleFixSelected = async () => {
-    if (!selectedAppId || selectedFindings.size === 0 || !data?.findings) {
+    if (!selectedAppId) {
+      showError("No app selected");
+      return;
+    }
+    if (selectedFindings.size === 0) {
       showError("No issues selected");
       return;
     }
+    if (!data?.findings) {
+      showError("No security review loaded");
+      return;
+    }
 
-    try {
-      setIsFixingSelected(true);
+    // Get the selected findings
+    const findingsToFix = data.findings.filter((finding) =>
+      selectedFindings.has(createFindingKey(finding)),
+    );
+    if (findingsToFix.length === 0) {
+      showError("No valid issues selected");
+      return;
+    }
 
-      // Get the selected findings
-      const findingsToFix = data.findings.filter((finding) =>
-        selectedFindings.has(createFindingKey(finding)),
-      );
-
-      // Create a new chat
-      const chatId = await ipc.chat.createChat(selectedAppId);
-
-      // Select the new chat (updates session/recent tracking and navigates)
-      selectChat({ chatId, appId: selectedAppId });
-      queryClient.invalidateQueries({ queryKey: queryKeys.chats.all });
-
-      // Build a comprehensive prompt for all selected issues
-      const issuesList = findingsToFix
-        .map(
-          (finding, index) =>
-            `${index + 1}. **${finding.title}** (${finding.level} severity)\n${finding.description}`,
-        )
-        .join("\n\n");
-
-      const prompt = `Please fix the following ${findingsToFix.length} security issue${findingsToFix.length !== 1 ? "s" : ""} in a simple and effective way:
-
-${issuesList}`;
-
-      await streamMessage({
-        prompt,
-        chatId,
-        appId: selectedAppId,
-        onSettled: () => {
-          setIsFixingSelected(false);
-          setSelectedFindings(new Set());
-        },
-      });
-    } catch (err) {
-      showError(`Failed to create fix chat: ${err}`);
-      setIsFixingSelected(false);
+    const result = await openFixChat({
+      findingsToFix,
+      setFixing: setIsFixingSelected,
+      onFixSettled: () => {
+        setSelectedFindings(new Set());
+      },
+    });
+    if (result === "existing") {
+      setSelectedFindings(new Set());
     }
   };
 
