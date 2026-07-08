@@ -966,6 +966,7 @@ ${componentSnippet}
           enableAppBlueprint:
             settings.enableAppBlueprint && updatedChat.app.needsAppBlueprint,
           codeExplorerAvailable,
+          testingEnabled: !!updatedChat.app?.testingEnabled,
         });
 
         // Add information about mentioned apps for build mode only.
@@ -1525,6 +1526,7 @@ This conversation includes one or more image attachments. When the user uploads 
                 freeModelMode,
                 frameworkType,
                 hasSupabaseProject: !!updatedChat.app?.supabaseProjectId,
+                testingEnabled: !!updatedChat.app?.testingEnabled,
               }),
               files: files,
               dyadDisableFiles: true,
